@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""浜戞ˉ闅ч亾鏈嶅姟绔?v1.2.0-gh锛圙itHub Codespaces 鐗堬級
-v1.0.1: 涓荤嚎绋嬮樆濉炰慨澶嶏紙鍘熺増璇斁 daemon 绾跨▼瀵艰嚧杩涚▼绉掗€€锛?v1.1.0: 鏂板
-  - HTTP 鍙?7922: GET /hb/ 蹇冭烦鍐欏叆锛坣ginx /hb/ 鍙嶄唬锛屽鎴风 15s 涓€娆★級
-  - HTTP 鍙?7922: GET /quota/ 棰濆害鏌ヨ锛堝鍣ㄥ唴 GITHUB_TOKEN 璋?api.github.com/user/usage锛?  - watchdog: 60s 鏃犲績璺?鈫?GITHUB_TOKEN 璋?stop API 鍋滄満鑷瘉
-v1.2.0: 鍥哄寲鐗堬紙鍏ヤ粨搴擄紝devcontainer 鑷姩鎷夎捣锛?  - BRIDGE_DIR 鏀逛负鐜鍙橀噺鍙厤锛堥粯璁?/workspaces/relay-test/bridge锛?  - 鍒犲惎鍔ㄥ嵆鍐?last_beat锛堝師鍧?14锛氭湇鍔′竴璧?watchdog 灏卞€掕鏃惰嚜鏉€锛?  - watchdog 棣栧績璺冲墠涓嶆瑁咃紱棣栧績璺冲悗瀹介檺 600s 鏃犲績璺虫墠鍋滄満
-鍗忚锛歮ux 甯?[4B 娴両D BE][1B flag(0=DATA,2=CLOSE)][2B len BE][payload]
+"""云桥隧道服务端 v1.2.0-gh（GitHub Codespaces 版）
+v1.0.1: 主线程阻塞修复（原版误放 daemon 线程导致进程秒退）
+v1.1.0: 新增
+  - HTTP 口 7922: GET /hb/ 心跳写入（nginx /hb/ 反代，客户端 15s 一次）
+  - HTTP 口 7922: GET /quota/ 额度查询（容器内 GITHUB_TOKEN 调 api.github.com/user/usage）
+  - watchdog: 60s 无心跳 → GITHUB_TOKEN 调 stop API 停机自毁
+v1.2.0: 固化版（入仓库，devcontainer 自动拉起）
+  - BRIDGE_DIR 改为环境变量可配（默认 /workspaces/relay-test/bridge）
+  - 删启动即写 last_beat（原坑#14：服务一起 watchdog 就倒计时自杀）
+  - watchdog 首心跳前不武装；首心跳后宽限 600s 无心跳才停机
+协议：mux 帧 [4B 流ID BE][1B flag(0=DATA,2=CLOSE)][2B len BE][payload]
 """
 import base64, gc, hashlib, json, os, queue, socket, socketserver, struct, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,7 +26,9 @@ IDLE_STREAM_KILL = 900
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 MAX_HEAD = 65536
 USER = 'dav'
-CENT_PER_CORE_HOUR = 1.8   # GitHub 瀹氫环锛? core-hour = $0.018锛?鏍告満 $0.036/h锛?BEAT_TIMEOUT = 300        # 蹇冭烦瓒呮椂锛堢锛夆啋 棣栧績璺虫瑁呭悗瀹介檺 300s锛坴1.2.1锛?
+CENT_PER_CORE_HOUR = 1.8   # GitHub 定价：1 core-hour = $0.018（2核机 $0.036/h）
+BEAT_TIMEOUT = 300        # 心跳超时（秒）→ 首心跳武装后宽限 300s（v1.2.1）
+
 def dav_pass():
     return os.environ.get('DAV_PASS', 'dav2026')
 
@@ -399,11 +406,11 @@ class TunnelServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 def _stop_codespace():
-    """watchdog: 璋?GitHub stop API 鍋滄満锛圙ITHUB_TOKEN 瀹瑰櫒鍐呰嚜甯︼級"""
+    """watchdog: 调 GitHub stop API 停机（GITHUB_TOKEN 容器内自带）"""
     name = os.environ.get('CODESPACE_NAME', '')
     token = os.environ.get('GITHUB_TOKEN', '')
     if not name or not token:
-        print('[watchdog] CODESPACE_NAME/GITHUB_TOKEN 缂哄け锛屾棤娉曞仠', flush=True)
+        print('[watchdog] CODESPACE_NAME/GITHUB_TOKEN 缺失，无法停', flush=True)
         return False
     req = urllib.request.Request(
         'https://api.github.com/user/codespaces/' + name + '/stop',
@@ -424,15 +431,15 @@ def _stop_codespace():
 
 
 def watchdog():
-    """v1.2.0: 棣栧績璺冲墠涓嶆瑁咃紙鏈嶅姟鍒氳捣瀹㈡埛绔繕娌¤繛锛屼笉鑷潃锛夛紱
-    棣栧績璺冲悗 600s 鏃犲績璺?鈫?stop API 鍋滄満鑷瘉"""
+    """v1.2.0: 首心跳前不武装（服务刚起客户端还没连，不自杀）；
+    首心跳后 600s 无心跳 → stop API 停机自毁"""
     armed = False
     while True:
         time.sleep(30)
         if not armed:
             if os.path.exists(BEAT_FILE):
                 armed = True
-                print('[watchdog] 宸叉瑁咃紙鏀跺埌棣栦釜蹇冭烦锛?, flush=True)
+                print('[watchdog] 已武装（收到首个心跳）', flush=True)
             continue
         try:
             last = float(open(BEAT_FILE).read().strip())
@@ -440,12 +447,12 @@ def watchdog():
             last = 0
         idle = time.time() - last
         if idle > BEAT_TIMEOUT:
-            print('[watchdog] 蹇冭烦涓柇 %.0fs锛堣秴 %ds锛夆啋 鍋滄満' % (idle, BEAT_TIMEOUT), flush=True)
+            print('[watchdog] 心跳中断 %.0fs（超 %ds）→ 停机' % (idle, BEAT_TIMEOUT), flush=True)
             if _stop_codespace():
                 time.sleep(3)
                 os._exit(0)
             else:
-                print('[watchdog] 鍋滄満澶辫触锛?0s 鍚庨噸璇?, flush=True)
+                print('[watchdog] 停机失败，60s 后重试', flush=True)
                 time.sleep(30)
 
 
@@ -472,7 +479,8 @@ def janitor():
 
 
 def _gh_usage():
-    """璋?api.github.com/user/usage 鍙?codespaces 棰濆害锛堢編鍒嗭級鈥斺€斿畼鏂?2026-12 瀹炴祴 404锛?    淇濈暀浠ｇ爜澶囨煡锛氳嫢 GitHub 鏈潵寮€鏀炬绔偣鑷姩鐢熸晥銆?""
+    """调 api.github.com/user/usage 取 codespaces 额度（美分）——官方 2026-12 实测 404，
+    保留代码备查：若 GitHub 未来开放此端点自动生效。"""
     token = os.environ.get('GITHUB_TOKEN', '')
     req = urllib.request.Request('https://api.github.com/user/usage',
                                  headers={'Authorization': 'Bearer ' + token,
@@ -555,12 +563,12 @@ if __name__ == '__main__':
     http_srv = ThreadingHTTPServer(('0.0.0.0', HTTP_PORT), HTTPHandler)
     threading.Thread(target=tun_srv.serve_forever, daemon=True).start()
     threading.Thread(target=http_srv.serve_forever, daemon=True).start()
-    print('TUNNEL v1.2.0-gh 闅ч亾 :%d + HTTP :%d锛?hb/ 蹇冭烦 / /quota/ 棰濆害锛寃atchdog 棣栧績璺虫瑁?%ds锛? % (
+    print('TUNNEL v1.2.0-gh 隧道 :%d + HTTP :%d（/hb/ 心跳 / /quota/ 额度，watchdog 首心跳武装 %ds）' % (
         TUN_PORT, HTTP_PORT, BEAT_TIMEOUT), flush=True)
-    # 涓荤嚎绋嬮樆濉烇細闅ч亾甯搁┗锛坴1.0.1 淇鐐癸級
+    # 主线程阻塞：隧道常驻（v1.0.1 修复点）
     import signal
     def _term(sig, frame):
-        print('TUNNEL 鏀跺埌閫€鍑轰俊鍙?, flush=True)
+        print('TUNNEL 收到退出信号', flush=True)
         os._exit(0)
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)
