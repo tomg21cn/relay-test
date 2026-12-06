@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Abasthan 云桥服务端 v7.0-ab（血统：Render 版 apiserver v6.5-fill0 固化版）
+"""Abasthan 云桥服务端 v7.1-ab（血统：Render 版 apiserver v6.5-fill0 固化版）
 
+v7.1 变更（2026-12-07 凌晨 503 根因实验产物）：
+  - 实验实锤：平台网关的健康检查与路由目标为预设端口 5173（Vite 默认口），
+    从不探测 8080。容器仅监听 8080（健康自测 200）时公网仍 503；
+    容器内 5173 起任意 HTTP 服务后公网立刻 200（路由 5173）；
+    杀掉 5173 后公网 502（网关直连失败）。且 PORT 环境变量平台并未注入
+    （文档宣称注入，实测 PORT= 空）。
+  - 对策：主口照旧监听 $PORT（默认 8080），并补第二个监听口 0.0.0.0:5173，
+    同一 H handler，WS 升级与 API 双口等效，网关路由 5173 即命中。
 与 v6.5 的差异（单端口移植手术，Abasthan Web Service 专用）：
   - 三口合一：API(7910)/代理测试(7920)/mux隧道(7921) 合并为一个 0.0.0.0:$PORT
     （PORT 由平台注入，默认 8080）。WS 升级请求（/tun/ + Upgrade: websocket）
@@ -681,7 +689,7 @@ def janitor():
 
 
 class H(BaseHTTPRequestHandler):
-    server_version = 'DLAPI/7.0-ab'
+    server_version = 'DLAPI/7.1-ab'
 
     def log_message(self, fmt, *args):
         pass
@@ -769,7 +777,7 @@ class H(BaseHTTPRequestHandler):
             pass
 
     def _home(self):
-        body = json.dumps({'ok': True, 'service': 'abasthan-bridge v7.0-ab',
+        body = json.dumps({'ok': True, 'service': 'abasthan-bridge v7.1-ab',
                            'port': LISTEN[1], 'fill_ratio': FILL_RATIO,
                            'web_dir': WEB_DIR, 'now': time.time()},
                           ensure_ascii=False).encode('utf-8')
@@ -1035,10 +1043,24 @@ class API(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
+def _listen_secondary():
+    """v7.1: 平台网关实锤路由 5173，补第二个监听口（双口同一 handler）"""
+    if LISTEN[1] == 5173:
+        return
+    time.sleep(0.5)  # 主口先起
+    try:
+        srv = API(('0.0.0.0', 5173), H)
+        print('SECONDARY listening on 0.0.0.0:5173 (gateway route fix v7.1)', flush=True)
+        srv.serve_forever()
+    except OSError as e:
+        print('SECONDARY 5173 bind failed: %s' % e, flush=True)
+
+
 if __name__ == '__main__':
     load_history()
     threading.Thread(target=janitor, daemon=True).start()
-    print('DLAPI  v7.0-ab listening on %s:%s (single-port: /api/ + /tun/ mux + fetch/filler; fill_ratio=%s; web_dir=%s)'
+    threading.Thread(target=_listen_secondary, daemon=True).start()
+    print('DLAPI  v7.1-ab listening on %s:%s + secondary :5173 (single-port merge: /api/ + /tun/ mux + fetch/filler; fill_ratio=%s; web_dir=%s)'
           % (LISTEN[0], LISTEN[1], FILL_RATIO, WEB_DIR), flush=True)
     print('TUNNEL merged into main port: wss://<host>[:port]/tun/ (Basic dav:***, stacks=512K, idle-kill=15min, frag-reassembly=v6.3)', flush=True)
     API(LISTEN, H).serve_forever()
